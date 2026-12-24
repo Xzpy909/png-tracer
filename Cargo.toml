@@ -1,0 +1,29 @@
+[package]
+name = "png-tracer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "A PNG and APNG decoder and encoder with no dependencies and no unsafe code"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Xzpy909/png-tracer"
+readme = "README.md"
+keywords = ["png", "apng", "image", "deflate", "zlib"]
+categories = ["multimedia::images", "compression"]
+exclude = ["/assets", "/CLAUDE.md"]
+# Publishing to crates.io is a separate decision; remove this line to allow it.
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[profile.release]
+debug = 1
+
+# Unoptimised pixel loops make the tests slow; the overflow checks stay on.
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
