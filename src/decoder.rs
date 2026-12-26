@@ -1,16 +1,13 @@
 //! The PNG decoder.
 
-use crate::animation::{BlendOp, DisposeOp, Frame, FrameInfo, Frames};
-use crate::checksum::adler32_continue;
+use crate::animation::{BlendOp, Canvas, DisposeOp, Frame, FrameInfo, Frames};
 use crate::chunk::{Chunk, Chunks};
-use crate::deflate::{check_adler, inflate_to, zlib_body, Consumer, InflateError, WINDOW};
-use crate::filter::{filter_distance, unfilter, RowFilter};
-use crate::image::Image;
+use crate::image::{rgba_len, Image, Rgba8Image, ToRgba8};
 use crate::info::*;
-use crate::interlace::passes;
+use crate::interlace::Pass;
 use crate::metadata::Reader;
+use crate::pixels::{self, Append, Each};
 use crate::DecodeError;
-use std::borrow::Cow;
 
 /// Decodes a PNG or APNG held in memory.
 ///
@@ -64,6 +61,44 @@ impl<'a> Decoder<'a> {
         Ok(Image { info: scan.info, data, damaged: damaged || scan.damaged })
     }
 
+    /// Decodes the image to red, green, blue, alpha with 8 bits each, like
+    /// [`decode`](Self::decode) and then [`Image::into_rgba8`]. This converts
+    /// rows as they come, which is faster and takes no memory for the pixels in
+    /// their stored format. The limit applies to the converted pixels.
+    pub fn decode_rgba8(&self) -> Result<Rgba8Image, DecodeError> {
+        let scan = self.scan(false)?;
+        let info = scan.info;
+        let (width, height) = (info.width, info.height);
+        let converter = ToRgba8::new(&info);
+        let (data, damaged) = if converter.is_identity() {
+            self.pixels(&info, width, height, &scan.image)?
+        } else {
+            let row = rgba_len(width, 1);
+            let size = self.checked_size(row, height)?;
+            pixels::filtered_size(&info, width, height, &scan.image, self.tolerant)?;
+            let (mut data, mut narrow) = if info.interlaced {
+                (vec![0; size], vec![[0; 4]; width as usize])
+            } else {
+                (Vec::with_capacity(size), Vec::new())
+            };
+            let mut rows = Each::new(|pass: &Pass, y, from: &[u8]| {
+                if info.interlaced {
+                    let pixels = &mut narrow[..pass.width(width) as usize];
+                    converter.convert(from, pixels);
+                    let to = &mut data[pass.row(y) * row..][..row];
+                    pass.scatter(32, width, pixels.as_flattened(), to);
+                } else {
+                    data.resize((y + 1) * row, 0);
+                    converter.convert(from, data[y * row..].as_chunks_mut().0);
+                }
+            });
+            let damaged =
+                pixels::read(&info, width, height, &scan.image, self.tolerant, &mut rows)?;
+            (data, damaged)
+        };
+        Ok(Rgba8Image { info, data, damaged: damaged || scan.damaged })
+    }
+
     /// Reads the frames of an animation. A still image gives one frame.
     pub fn frames(&self) -> Result<Frames<'a>, DecodeError> {
         let scan = self.scan(false)?;
@@ -76,8 +111,23 @@ impl<'a> Decoder<'a> {
         Ok(Frames::new(self.clone(), scan.info, frames, error))
     }
 
-    pub(crate) fn limit(&self) -> usize {
-        self.max_bytes
+    /// Draws a frame of an animation. The canvas must be ready for it.
+    pub(crate) fn draw(
+        &self,
+        info: &Info,
+        frame: &FrameInfo,
+        parts: &[&[u8]],
+        canvas: &mut Canvas,
+    ) -> Result<(), DecodeError> {
+        let converter = ToRgba8::new(info);
+        let mut converted = vec![[0; 4]; frame.width as usize];
+        let mut rows = Each::new(|pass: &Pass, y, from: &[u8]| {
+            let pixels = &mut converted[..pass.width(frame.width) as usize];
+            converter.convert(from, pixels);
+            canvas.draw(frame, pass, y, pixels);
+        });
+        pixels::read(info, frame.width, frame.height, parts, self.tolerant, &mut rows)?;
+        Ok(())
     }
 
     pub(crate) fn frame(
@@ -194,7 +244,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Decompresses, unfilters and deinterlaces the pixels of an image or frame.
+    /// Decodes the pixels of an image or frame, in the format they are stored in.
     fn pixels(
         &self,
         info: &Info,
@@ -204,153 +254,29 @@ impl<'a> Decoder<'a> {
     ) -> Result<(Vec<u8>, bool), DecodeError> {
         let bits = info.bits_per_pixel();
         let row = row_bytes(width, bits);
-        // Every row of every pass has a filter byte in front.
-        let filtered = passes(info.interlaced, width, height).try_fold(0usize, |sum, (_, w, h)| {
-            let pass = row_bytes(w, bits).checked_add(1)?.checked_mul(h as usize)?;
-            sum.checked_add(pass)
+        let size = self.checked_size(row, height)?;
+        pixels::filtered_size(info, width, height, parts, self.tolerant)?;
+        if !info.interlaced {
+            let mut rows = Append::new(row, height);
+            let damaged = pixels::read(info, width, height, parts, self.tolerant, &mut rows)?;
+            return Ok((rows.data, damaged));
+        }
+        let mut data = vec![0; size];
+        let mut rows = Each::new(|pass: &Pass, y, from: &[u8]| {
+            let start = pass.row(y) * row;
+            pass.scatter(bits, width, from, &mut data[start..start + row]);
         });
-        let (Some(size), Some(filtered)) = (row.checked_mul(height as usize), filtered) else {
-            return Err(DecodeError::TooLarge);
-        };
+        let damaged = pixels::read(info, width, height, parts, self.tolerant, &mut rows)?;
+        Ok((data, damaged))
+    }
+
+    /// The size of a picture, if it is within the limit.
+    pub(crate) fn checked_size(&self, row: usize, height: u32) -> Result<usize, DecodeError> {
+        let size = row.checked_mul(height as usize).ok_or(DecodeError::TooLarge)?;
         if size > self.max_bytes {
             return Err(DecodeError::TooLarge);
         }
-
-        let stream = match parts {
-            [one] => Cow::Borrowed(*one),
-            many => Cow::Owned(many.concat()),
-        };
-        // DEFLATE spends at least two bits on 258 bytes. This keeps small files
-        // from making us reserve a lot of memory.
-        if !self.tolerant && filtered / 1032 > stream.len() {
-            return Err(DecodeError::Pixels(InflateError::Truncated));
-        }
-        let body = zlib_body(&stream).map_err(DecodeError::Pixels)?;
-        let mut data = vec![0; filtered];
-        let mut rows = Rows::new(info, width, height);
-        let result = inflate_to(body, &mut data, filtered, &mut rows);
-        rows.sum(&data, result.written);
-        let mut error = match result.error {
-            // Surplus data after the last row does no harm.
-            Some(InflateError::TooLarge) => None,
-            Some(e) => Some(e),
-            None if result.written < filtered => Some(InflateError::Truncated),
-            None => check_adler(&body[result.consumed..], rows.adler).err(),
-        };
-        let mut damaged = false;
-        if self.tolerant && result.written > 0 {
-            damaged = error.take().is_some();
-            // Copies of matches may have run past their end.
-            let slack = data.len().min(result.written + 64);
-            data[result.written..slack].fill(0);
-        }
-        if let Some(e) = error {
-            return Err(DecodeError::Pixels(e));
-        }
-        rows.restore(&mut data, filtered);
-        if rows.bad_filter && !self.tolerant {
-            return Err(DecodeError::Invalid("unknown row filter"));
-        }
-        damaged |= rows.bad_filter;
-        if !info.interlaced {
-            data.truncate(size);
-            return Ok((data, damaged));
-        }
-
-        let mut image = vec![0; size];
-        let mut rest = &data[..];
-        for (pass, w, h) in passes(true, width, height) {
-            let pass_row = row_bytes(w, bits);
-            let (these, others) = rest.split_at(pass_row * h as usize);
-            rest = others;
-            for (y, from) in these.chunks_exact(pass_row).enumerate() {
-                let start = pass.row(y) * row;
-                pass.scatter(bits, from, w as usize, &mut image[start..start + row]);
-            }
-        }
-        Ok((image, damaged))
-    }
-}
-
-/// Restores filtered rows in place as they come out of the decompressor, and
-/// closes the gaps the filter bytes leave.
-struct Rows {
-    bytes_per_pixel: usize,
-    /// Row length and number of rows left, for each pass.
-    passes: std::vec::IntoIter<(usize, u32)>,
-    pass: (usize, u32),
-    /// Start of the next filtered row, and where it goes.
-    from: usize,
-    to: usize,
-    /// Whether the next row is the first of its pass.
-    first: bool,
-    zeros: Vec<u8>,
-    bad_filter: bool,
-    /// Checksum of the filtered data, and how much of it that covers.
-    adler: u32,
-    summed: usize,
-}
-
-impl Rows {
-    fn new(info: &Info, width: u32, height: u32) -> Self {
-        let bits = info.bits_per_pixel();
-        let passes: Vec<(usize, u32)> = passes(info.interlaced, width, height)
-            .map(|(_, w, h)| (row_bytes(w, bits), h))
-            .collect();
-        let mut passes = passes.into_iter();
-        Rows {
-            bytes_per_pixel: filter_distance(bits),
-            pass: passes.next().unwrap_or((0, 0)),
-            passes,
-            from: 0,
-            to: 0,
-            first: true,
-            zeros: vec![0; row_bytes(width, bits)],
-            bad_filter: false,
-            adler: 1,
-            summed: 0,
-        }
-    }
-
-    /// Takes the data up to `written` into the checksum.
-    fn sum(&mut self, data: &[u8], written: usize) {
-        self.adler = adler32_continue(self.adler, &data[self.summed..written]);
-        self.summed = written;
-    }
-
-    /// Restores the rows that end before `end`.
-    fn restore(&mut self, data: &mut [u8], end: usize) {
-        loop {
-            if self.pass.1 == 0 {
-                let Some(next) = self.passes.next() else { return };
-                self.pass = next;
-                self.first = true;
-            }
-            let row = self.pass.0;
-            let (from, to) = (self.from, self.to);
-            if from + 1 + row > end {
-                return;
-            }
-            let filter = RowFilter::from_byte(data[from]).unwrap_or_else(|| {
-                self.bad_filter = true;
-                RowFilter::None
-            });
-            data.copy_within(from + 1..from + 1 + row, to);
-            let (done, current) = data.split_at_mut(to);
-            let above = if self.first { &self.zeros[..row] } else { &done[to - row..] };
-            unfilter(filter, self.bytes_per_pixel, above, &mut current[..row]);
-            self.from += row + 1;
-            self.to += row;
-            self.pass.1 -= 1;
-            self.first = false;
-        }
-    }
-}
-
-impl Consumer for Rows {
-    fn progress(&mut self, out: &mut [u8], written: usize) {
-        self.sum(out, written);
-        self.restore(out, written.saturating_sub(WINDOW));
+        Ok(size)
     }
 }
 

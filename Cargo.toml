@@ -3,7 +3,7 @@ name = "png-tracer"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "A PNG and APNG decoder and encoder with no dependencies and no unsafe code"
+description = "A PNG and APNG decoder and encoder with no dependencies"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Xzpy909/png-tracer"
 readme = "README.md"
@@ -16,7 +16,8 @@ publish = false
 [dependencies]
 
 [lints.rust]
-unsafe_code = "forbid"
+# Only src/x86.rs may use it, for instructions the compiler does not find by itself.
+unsafe_code = "deny"
 missing_docs = "warn"
 
 [profile.release]

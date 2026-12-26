@@ -1,7 +1,8 @@
 //! Animated PNG: frames and how they combine. PNG clause 11.3.6 and annex on APNG.
 
-use crate::image::rgba8;
+use crate::image::rgba_len;
 use crate::info::Info;
+use crate::interlace::Pass;
 use crate::{DecodeError, Decoder};
 use std::time::Duration;
 
@@ -113,6 +114,12 @@ impl<'a> Frames<'a> {
         &self.info
     }
 
+    /// Drops the frames to come, which build on one that is bad.
+    fn stop(&mut self) {
+        self.frames = Vec::new().into_iter();
+        self.error = None;
+    }
+
     /// Turns the frames into complete pictures.
     pub fn rendered(self) -> RenderedFrames<'a> {
         RenderedFrames { frames: self, canvas: None }
@@ -128,9 +135,7 @@ impl Iterator for Frames<'_> {
         };
         let frame = self.decoder.frame(&self.info, info, &parts);
         if frame.is_err() {
-            // Later frames build on this one.
-            self.frames = Vec::new().into_iter();
-            self.error = None;
+            self.stop();
         }
         Some(frame)
     }
@@ -163,32 +168,33 @@ impl Iterator for RenderedFrames<'_> {
     type Item = Result<RenderedFrame, DecodeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let frame = match self.frames.next()? {
-            Ok(frame) => frame,
-            Err(e) => return Some(Err(e)),
+        let frames = &mut self.frames;
+        let Some((frame, parts)) = frames.frames.next() else {
+            return frames.error.take().map(Err);
         };
-        let info = &self.frames.info;
-        let canvas = match &mut self.canvas {
-            Some(canvas) => canvas,
-            None => {
-                // Four bytes per pixel can be more than the image itself takes.
-                let size = info.width as u64 * info.height as u64 * 4;
-                if size > self.frames.decoder.limit() as u64 {
-                    self.frames.frames = Vec::new().into_iter();
-                    self.frames.error = None;
-                    return Some(Err(DecodeError::TooLarge));
-                }
-                self.canvas.insert(Canvas::new(info.width, info.height))
-            }
+        let result = match &mut self.canvas {
+            Some(canvas) => Ok(canvas),
+            // Four bytes per pixel can be more than the image itself takes.
+            None => frames
+                .decoder
+                .checked_size(rgba_len(frames.info.width, 1), frames.info.height)
+                .map(|size| self.canvas.insert(Canvas::new(frames.info.width, size))),
         };
-        let rgba = canvas.draw(info, &frame).to_vec();
-        Some(Ok(RenderedFrame { rgba, duration: frame.info.duration() }))
+        let result = result.and_then(|canvas| {
+            canvas.begin(frame);
+            frames.decoder.draw(&frames.info, &frame, &parts, canvas)?;
+            Ok(RenderedFrame { rgba: canvas.rgba.clone(), duration: frame.duration() })
+        });
+        if result.is_err() {
+            frames.stop();
+        }
+        Some(result)
     }
 }
 
 /// The picture an animation is drawn on.
 #[derive(Clone, Debug)]
-struct Canvas {
+pub(crate) struct Canvas {
     width: usize,
     rgba: Vec<u8>,
     /// The last frame, and what it covered if that must come back.
@@ -196,8 +202,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(width: u32, height: u32) -> Self {
-        let size = width as usize * height as usize * 4;
+    fn new(width: u32, size: usize) -> Self {
         Canvas { width: width as usize, rgba: vec![0; size], last: None }
     }
 
@@ -211,7 +216,8 @@ impl Canvas {
             .map(move |row| &mut row[x..x + w])
     }
 
-    fn draw(&mut self, image: &Info, frame: &Frame) -> &[u8] {
+    /// Disposes of the last frame and gets ready for the next.
+    fn begin(&mut self, mut info: FrameInfo) {
         let first = self.last.is_none();
         if let Some((last, covered)) = self.last.take() {
             let row_bytes = last.width as usize * 4;
@@ -224,8 +230,6 @@ impl Canvas {
                 }
             }
         }
-
-        let mut info = frame.info;
         if first && info.dispose == DisposeOp::Previous {
             info.dispose = DisposeOp::Background;
         }
@@ -234,20 +238,26 @@ impl Canvas {
             self.area(&info).for_each(|row| covered.extend_from_slice(row));
         }
         self.last = Some((info, covered));
+    }
 
-        let pixels = rgba8(image, info.width, info.height, &frame.data);
-        let rows = pixels.chunks_exact(info.width as usize * 4);
-        for (to, from) in self.area(&info).zip(rows) {
-            match info.blend {
-                BlendOp::Source => to.copy_from_slice(from),
-                BlendOp::Over => {
-                    for (to, from) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks().0) {
-                        over(to, from);
-                    }
+    /// Draws row `y` of a pass of a frame.
+    pub fn draw(&mut self, frame: &FrameInfo, pass: &Pass, y: usize, pixels: &[[u8; 4]]) {
+        let start = (frame.y as usize + pass.row(y)) * self.width + frame.x as usize;
+        let row = &mut self.rgba.as_chunks_mut::<4>().0[start..][..frame.width as usize];
+        let (first, distance) = pass.columns();
+        match frame.blend {
+            BlendOp::Source if distance == 1 => row.copy_from_slice(pixels),
+            BlendOp::Source => {
+                for (to, from) in row[first..].iter_mut().step_by(distance).zip(pixels) {
+                    *to = *from;
+                }
+            }
+            BlendOp::Over => {
+                for (to, from) in row[first..].iter_mut().step_by(distance).zip(pixels) {
+                    over(to, from);
                 }
             }
         }
-        &self.rgba
     }
 }
 

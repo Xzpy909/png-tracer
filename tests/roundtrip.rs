@@ -297,3 +297,33 @@ fn wrong_input_is_refused() {
         invalid(i, &[0, 1]);
     }
 }
+
+#[test]
+fn every_way_to_decode_agrees() {
+    for (i, (color_type, depth)) in formats().into_iter().enumerate() {
+        // Rows longer and shorter than the parts the decoder works in.
+        for (width, height) in [(70_001, 3), (301, 257), (33, 9), (5, 700)] {
+            for interlaced in [false, true] {
+                let (mut info, data) = picture(width, height, color_type, depth);
+                info.interlaced = interlaced;
+                if color_type == ColorType::Rgb {
+                    info.transparency = Some(Transparency::Rgb([1, 2, 3]));
+                }
+                let filtering = [Filtering::Fixed(RowFilter::Paeth), Filtering::default()][i % 2];
+                let file =
+                    Encoder::new(info).effort(Effort::Fast).filtering(filtering).encode(&data);
+                let decoder = Decoder::new(file.as_ref().unwrap());
+                let image = decoder.decode().unwrap();
+                assert!(image.data == data, "{color_type:?} {depth} {width}");
+                let rgba = image.to_rgba8();
+                assert!(decoder.decode_rgba8().unwrap().data == rgba);
+                let wide = image.to_rgba16();
+                assert!(rgba
+                    .iter()
+                    .zip(wide)
+                    .all(|(&a, b)| (b as i32 - a as i32 * 257).abs() < 129));
+                assert!(image.into_rgba8() == rgba);
+            }
+        }
+    }
+}

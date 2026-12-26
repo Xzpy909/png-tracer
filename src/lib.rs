@@ -1,4 +1,4 @@
-//! A PNG and APNG decoder and encoder with no dependencies and no unsafe code.
+//! A PNG and APNG decoder and encoder with no dependencies.
 //!
 //! ```
 //! let pixels = [255, 0, 0, 255, 0, 0, 255, 128]; // two RGBA pixels
@@ -29,7 +29,10 @@ mod info;
 mod interlace;
 mod metadata;
 mod parallel;
+mod pixels;
 mod reduce;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 pub use animation::{BlendOp, DisposeOp, Frame, FrameInfo, Frames, RenderedFrame, RenderedFrames};
 pub use decoder::Decoder;
@@ -37,7 +40,7 @@ pub use deflate::Effort;
 pub use encoder::{encode_rgb8, encode_rgba8, Encoder, Filtering};
 pub use error::{DecodeError, EncodeError};
 pub use filter::RowFilter;
-pub use image::Image;
+pub use image::{Image, Rgba8Image};
 pub use info::*;
 
 /// Decodes a PNG with default settings. For an animation, see [`Decoder::frames`].

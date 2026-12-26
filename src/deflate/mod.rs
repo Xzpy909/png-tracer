@@ -11,7 +11,7 @@ mod optimal;
 
 use crate::checksum::adler32;
 pub use compress::deflate;
-pub(crate) use inflate::{inflate_to, Consumer};
+pub(crate) use inflate::{inflate_to, Bits, Output, ROOM};
 pub(crate) use optimal::estimate;
 use std::fmt;
 
@@ -60,22 +60,17 @@ impl std::error::Error for InflateError {}
 ///
 /// Returns the data and the number of input bytes the stream occupied.
 pub fn inflate(input: &[u8], max_len: usize) -> Result<(Vec<u8>, usize), InflateError> {
-    let mut out = Vec::new();
-    let r = inflate_to(input, &mut out, max_len, &mut ());
-    match r.error {
-        Some(e) => Err(e),
-        None => {
-            out.truncate(r.written);
-            Ok((out, r.consumed))
-        }
-    }
+    let mut bits = Bits::new(&[], input);
+    let out = inflate::inflate_all(&mut bits, max_len)?;
+    Ok((out, bits.consumed()))
 }
 
 /// Decompresses a zlib stream of at most `max_len` output bytes and checks its Adler-32.
 pub fn zlib_decompress(input: &[u8], max_len: usize) -> Result<Vec<u8>, InflateError> {
-    let body = zlib_body(input)?;
-    let (out, used) = inflate(body, max_len)?;
-    check_adler(&body[used..], adler32(&out))?;
+    let mut bits = Bits::new(&[], input);
+    bits.zlib_header()?;
+    let out = inflate::inflate_all(&mut bits, max_len)?;
+    bits.check_adler(adler32(&out))?;
     Ok(out)
 }
 
@@ -104,32 +99,6 @@ pub(crate) fn zlib_compress_best(data: &[u8], threads: usize, out: &mut Vec<u8>)
     out.extend_from_slice(&[0x78, 0xDA]);
     compress::deflate_best(data, threads, out);
     out.extend_from_slice(&adler32(data).to_be_bytes());
-}
-
-/// Checks the two-byte zlib header and returns what follows it.
-pub(crate) fn zlib_body(input: &[u8]) -> Result<&[u8], InflateError> {
-    let [cmf, flg, body @ ..] = input else {
-        return Err(InflateError::Truncated);
-    };
-    if cmf & 0x0F != 8 || cmf >> 4 > 7 {
-        return Err(InflateError::Corrupt("unknown compression method"));
-    }
-    if !(*cmf as u32 * 256 + *flg as u32).is_multiple_of(31) {
-        return Err(InflateError::Corrupt("bad zlib header check"));
-    }
-    if flg & 0x20 != 0 {
-        return Err(InflateError::Corrupt("preset dictionary"));
-    }
-    Ok(body)
-}
-
-/// Compares the big-endian Adler-32 at the start of `trailer` with the actual one.
-pub(crate) fn check_adler(trailer: &[u8], actual: u32) -> Result<(), InflateError> {
-    let stored = trailer.first_chunk::<4>().ok_or(InflateError::Truncated)?;
-    if u32::from_be_bytes(*stored) != actual {
-        return Err(InflateError::Checksum);
-    }
-    Ok(())
 }
 
 /// Match lengths by symbol - 257: (base length, extra bits). RFC 1951, 3.2.5.
