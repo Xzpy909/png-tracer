@@ -5,81 +5,118 @@
 //! of the literal table can hold two literals at once, which filtered image
 //! data rewards.
 
-#[cfg(doc)]
-use super::WINDOW;
 use super::{InflateError, CODE_LENGTH_ORDER, DISTANCES, LENGTHS, MAX_MATCH};
 
-/// What came out of a stream, including one that failed part-way.
-pub(crate) struct Inflated {
-    /// Valid bytes at the start of the output.
-    pub written: usize,
-    /// Input bytes used, rounded up to a whole byte.
-    pub consumed: usize,
-    pub error: Option<InflateError>,
+/// Where decompressed data goes. The inflater writes into a buffer and asks
+/// for room when that is full.
+pub(crate) trait Output {
+    /// Makes room for at least [`ROOM`] bytes from `pos` on, by growing the
+    /// buffer or by dropping data from its start and lowering `pos`. The last
+    /// [`WINDOW`](super::WINDOW) bytes before `pos` must stay, as later matches
+    /// copy from them.
+    ///
+    /// Also called once at the end, when room is no longer needed.
+    fn make_room(&mut self, buf: &mut Vec<u8>, pos: &mut usize) -> Result<(), InflateError>;
 }
 
-/// Works on the output while it is being made and still in the processor's cache.
-pub(crate) trait Consumer {
-    /// The first `written` bytes of `out` are complete. The consumer may change
-    /// them, except for the last [`WINDOW`], which later matches copy from.
-    fn progress(&mut self, out: &mut [u8], written: usize);
+/// Free space the inflater needs to go on: what one round of its loop writes,
+/// and what copies may write past their end.
+pub(crate) const ROOM: usize = MAX_MATCH + SLACK + 8;
+
+/// Copies may write this far past the end of a match.
+const SLACK: usize = 32;
+
+/// Collects all output, up to a limit.
+struct Collect {
+    max: usize,
 }
 
-impl Consumer for () {
-    fn progress(&mut self, _: &mut [u8], _: usize) {}
+impl Output for Collect {
+    fn make_room(&mut self, buf: &mut Vec<u8>, pos: &mut usize) -> Result<(), InflateError> {
+        if *pos > self.max {
+            return Err(InflateError::TooLarge);
+        }
+        if buf.len() - *pos < ROOM {
+            let len = (buf.len() * 2).clamp(4096, self.max.max(4096));
+            buf.resize(len.max(*pos).saturating_add(ROOM), 0);
+        }
+        Ok(())
+    }
 }
 
-/// Output between two calls of the consumer.
-const STRIDE: usize = 64 << 10;
+/// Decompresses into memory, up to `max` bytes.
+pub(crate) fn inflate_all(bits: &mut Bits, max: usize) -> Result<Vec<u8>, InflateError> {
+    let mut out = Vec::new();
+    let len = inflate_to(bits, &mut out, &mut Collect { max })?;
+    out.truncate(len);
+    Ok(out)
+}
 
 /// Bits of the first-level tables.
 const LITLEN_BITS: u32 = 12;
 const DIST_BITS: u32 = 9;
+const CODE_LENGTH_BITS: u32 = 7;
 
 // Table entries. The low byte is the number of bits to consume. Then:
 //   literals:  LITERAL set, value in bits 8..16; with PAIR set, a second in bits 16..24
-//   lengths and distances:  extra bit count in bits 8..13, base in bits 13..28
-//   sub-table: SUBTABLE set, index bits in bits 8..13, offset in bits 13..28
+//   lengths and distances:  the low byte counts the extra bits too, bits 8..12
+//     are the length of the code alone, and the base is in bits 16..31
+//   sub-table: SUBTABLE set, index bits in bits 8..12, offset in bits 16..31
 const LITERAL: u32 = 1 << 31;
 const PAIR: u32 = 1 << 30;
-const SUBTABLE: u32 = 1 << 29;
-const SPECIAL: u32 = 1 << 28;
-const END: u32 = SPECIAL | 1 << 8;
+const SUBTABLE: u32 = 1 << 13;
+const SPECIAL: u32 = 1 << 14;
+const END: u32 = SPECIAL | 1 << 15;
 /// No code maps here.
 const INVALID: u32 = SPECIAL;
 
-#[derive(Clone, Copy)]
-struct Bits<'a> {
+/// Input as a stream of bits. The input may be in several pieces.
+pub(crate) struct Bits<'a> {
     input: &'a [u8],
     pos: usize,
+    /// The pieces after `input`.
+    later: &'a [&'a [u8]],
+    /// Size of the pieces before `input`.
+    before: usize,
+    /// The next `count` bits. Bits above those may be set already, to what
+    /// they will be when they count.
     buf: u64,
     count: u32,
 }
 
-impl Bits<'_> {
+impl<'a> Bits<'a> {
+    /// Reads `first` and then the pieces in `later`.
+    pub fn new(later: &'a [&'a [u8]], first: &'a [u8]) -> Self {
+        Bits { input: first, pos: 0, later, before: 0, buf: 0, count: 0 }
+    }
+
     /// Tops the buffer up to at least 56 bits, or to whatever input is left.
-    #[inline(always)]
     fn refill(&mut self) {
         if let Some(Some(bytes)) = self.input.get(self.pos..).map(|s| s.first_chunk::<8>()) {
-            // Bits above `count` may be set already; they are the same input bits.
             self.buf |= u64::from_le_bytes(*bytes) << self.count;
             self.pos += ((63 - self.count) >> 3) as usize;
             self.count |= 56;
-        } else {
-            self.refill_tail();
+            return;
+        }
+        while self.count < 56 {
+            if let Some(&byte) = self.input.get(self.pos) {
+                self.buf |= (byte as u64) << self.count;
+                self.pos += 1;
+                self.count += 8;
+            } else if !self.next_piece() {
+                return;
+            }
         }
     }
 
-    #[cold]
-    fn refill_tail(&mut self) {
-        while self.count < 56 && self.pos < self.input.len() {
-            self.buf |= (self.input[self.pos] as u64) << self.count;
-            self.pos += 1;
-            self.count += 8;
-        }
+    /// Goes on to the next piece of input, if there is one.
+    fn next_piece(&mut self) -> bool {
+        let Some((next, later)) = self.later.split_first() else { return false };
+        self.before += self.input.len();
+        (self.input, self.later, self.pos) = (next, later, 0);
+        true
     }
 
-    #[inline(always)]
     fn consume(&mut self, n: u32) -> Result<(), InflateError> {
         if n > self.count {
             return Err(InflateError::Truncated);
@@ -89,189 +126,221 @@ impl Bits<'_> {
         Ok(())
     }
 
-    /// Reads up to 16 bits.
-    fn take(&mut self, n: u32) -> Result<u32, InflateError> {
+    /// Reads up to 32 bits.
+    pub fn take(&mut self, n: u32) -> Result<u32, InflateError> {
         self.refill();
         let v = (self.buf & ((1 << n) - 1)) as u32;
         self.consume(n)?;
         Ok(v)
     }
 
+    /// Skips to the next byte boundary.
+    pub fn align(&mut self) {
+        let partial = self.count % 8;
+        self.buf >>= partial;
+        self.count -= partial;
+    }
+
     /// Input bytes used so far; a partly used byte counts.
-    fn consumed(&self) -> usize {
-        self.pos - (self.count / 8) as usize
+    pub fn consumed(&self) -> usize {
+        self.before + self.pos - (self.count / 8) as usize
+    }
+
+    /// Reads and checks the header of a zlib stream.
+    pub fn zlib_header(&mut self) -> Result<(), InflateError> {
+        let cmf = self.take(8)?;
+        let flags = self.take(8)?;
+        if cmf & 0x0F != 8 || cmf >> 4 > 7 {
+            return Err(InflateError::Corrupt("unknown compression method"));
+        }
+        if !(cmf * 256 + flags).is_multiple_of(31) {
+            return Err(InflateError::Corrupt("bad zlib header check"));
+        }
+        if flags & 0x20 != 0 {
+            return Err(InflateError::Corrupt("preset dictionary"));
+        }
+        Ok(())
+    }
+
+    /// Reads the Adler-32 at the end of a zlib stream and compares it with the actual one.
+    pub fn check_adler(&mut self, actual: u32) -> Result<(), InflateError> {
+        self.align();
+        if self.take(32)?.swap_bytes() != actual {
+            return Err(InflateError::Checksum);
+        }
+        Ok(())
+    }
+
+    /// Whether the buffer holds all the input that is left.
+    fn at_end(&self) -> bool {
+        self.pos == self.input.len() && self.later.iter().all(|piece| piece.is_empty())
     }
 }
 
 /// Fills `table` for the code with the given lengths. `entry` gives the entry
-/// of a symbol without its bit count.
+/// of a symbol from the symbol and its code's length in this table. With
+/// `pairs`, an entry holds two literals where both fit.
 fn build_table(
     lens: &[u8],
     bits: u32,
     table: &mut Vec<u32>,
     allow_incomplete: bool,
-    entry: impl Fn(usize) -> u32,
+    pairs: bool,
+    entry: impl Fn(usize, u32) -> u32,
 ) -> Result<(), InflateError> {
-    let mut counts = [0u16; 16];
+    let mut counts = [0usize; 16];
     for &l in lens {
         counts[l as usize] += 1;
     }
     counts[0] = 0;
-    let size = 1usize << bits;
-    table.clear();
-    table.resize(size, INVALID);
-
     let mut left = 1i32;
-    let mut next = [0u16; 16];
-    let mut code = 0u16;
-    for len in 1..16 {
-        left = left * 2 - counts[len] as i32;
+    for &count in &counts[1..] {
+        left = left * 2 - count as i32;
         if left < 0 {
             return Err(InflateError::Corrupt("over-subscribed code"));
         }
-        code = (code + counts[len - 1]) << 1;
-        next[len] = code;
     }
     // A code with a single one-bit symbol, or none, is legal though incomplete.
     if left > 0 && !(allow_incomplete && counts[2..].iter().all(|&c| c == 0)) {
         return Err(InflateError::Corrupt("incomplete code"));
     }
 
-    // Sub-tables are as deep as the longest code that shares their prefix.
-    // Canonical codes grow with length, so walking lengths downwards means the
-    // first code to reach a prefix is the longest.
-    let mut long = [(0u16, 0u8, 0u16); 288];
-    let mut long_count = 0;
+    // Symbols by length of their code. Those of one length are at
+    // `starts[len]..starts[len + 1]`, and the literals among them come first.
+    let mut starts = [0usize; 17];
+    for len in 1..16 {
+        starts[len + 1] = starts[len] + counts[len];
+    }
+    let mut next = starts;
+    let mut literals = [0usize; 16];
+    let mut sorted = [(0u16, 0u16); 288];
     for (sym, &len) in lens.iter().enumerate() {
-        if len == 0 {
-            continue;
-        }
-        let len = len as u32;
-        let code = next[len as usize];
-        next[len as usize] += 1;
-        let rev = (code.reverse_bits() >> (16 - len)) as usize;
-        if len <= bits {
-            let e = entry(sym) | len;
-            for slot in table[rev..].iter_mut().step_by(1 << len) {
-                *slot = e;
-            }
-        } else {
-            long[long_count] = (rev as u16, len as u8, sym as u16);
-            long_count += 1;
+        if len != 0 {
+            sorted[next[len as usize]].1 = sym as u16;
+            next[len as usize] += 1;
+            literals[len as usize] += (sym < 256) as usize;
         }
     }
-    let long = &mut long[..long_count];
-    long.sort_unstable_by_key(|&(_, len, _)| std::cmp::Reverse(len));
-    for &(rev, len, sym) in long.iter() {
-        let (rev, len) = (rev as usize, len as u32);
-        let prefix = rev & (size - 1);
-        if table[prefix] & SUBTABLE == 0 {
-            let sub_bits = len - bits;
-            table[prefix] = SUBTABLE | (table.len() as u32) << 13 | sub_bits << 8 | bits;
-            table.resize(table.len() + (1 << sub_bits), INVALID);
+    // The codes themselves, first bit lowest as in the input.
+    let mut code = 0u16;
+    for len in 1..16 {
+        for (rev, _) in &mut sorted[starts[len]..starts[len + 1]] {
+            *rev = code.reverse_bits() >> (16 - len);
+            code += 1;
         }
-        let link = table[prefix];
-        let sub_size = 1usize << (link >> 8 & 31);
-        let start = (link >> 13 & 0x7FFF) as usize;
-        let e = entry(sym as usize) | (len - bits);
-        for slot in
-            table[start..start + sub_size][rev >> bits..].iter_mut().step_by(1 << (len - bits))
-        {
-            *slot = e;
+        code <<= 1;
+    }
+
+    // The table for codes of up to `len` bits is that for shorter codes, twice,
+    // with the codes of `len` bits put in.
+    let size = 1usize << bits;
+    table.clear();
+    table.resize(size, INVALID);
+    let mut filled = 1;
+    for len in 1..=bits as usize {
+        table.copy_within(..filled, filled);
+        filled *= 2;
+        let part = &mut table[..filled];
+        for &(rev, sym) in &sorted[starts[len]..starts[len + 1]] {
+            part[rev as usize] = entry(sym as usize, len as u32) + len as u32;
+        }
+        if !pairs {
+            continue;
+        }
+        for first_len in 1..len {
+            let second_len = len - first_len;
+            let seconds = &sorted[starts[second_len]..][..literals[second_len]];
+            if seconds.is_empty() {
+                continue;
+            }
+            for &(rev, sym) in &sorted[starts[first_len]..][..literals[first_len]] {
+                let first = LITERAL | PAIR | (sym as u32) << 8 | len as u32;
+                for &(rev2, sym2) in seconds {
+                    part[rev as usize | (rev2 as usize) << first_len] = first | (sym2 as u32) << 16;
+                }
+            }
+        }
+    }
+
+    // Sub-tables are as deep as the longest code that shares their prefix, so
+    // the longest codes go first.
+    for len in (bits as usize + 1..16).rev() {
+        for &(rev, sym) in &sorted[starts[len]..starts[len + 1]] {
+            let prefix = rev as usize & (size - 1);
+            let rest = len as u32 - bits;
+            if table[prefix] & SUBTABLE == 0 {
+                table[prefix] = SUBTABLE | (table.len() as u32) << 16 | rest << 8 | bits;
+                table.resize(table.len() + (1 << rest), INVALID);
+            }
+            let link = table[prefix];
+            let start = (link >> 16) as usize;
+            let sub_table = &mut table[start..start + (1 << (link >> 8 & 15))];
+            let e = entry(sym as usize, rest) + rest;
+            for slot in sub_table[rev as usize >> bits..].iter_mut().step_by(1 << rest) {
+                *slot = e;
+            }
         }
     }
     Ok(())
 }
 
-fn litlen_entry(sym: usize) -> u32 {
+fn litlen_entry(sym: usize, len: u32) -> u32 {
     match sym {
         0..=255 => LITERAL | (sym as u32) << 8,
         256 => END,
         257..=285 => {
             let (base, extra) = LENGTHS[sym - 257];
-            (base as u32) << 13 | (extra as u32) << 8
+            (base as u32) << 16 | len << 8 | extra as u32
         }
         _ => INVALID,
     }
 }
 
-fn dist_entry(sym: usize) -> u32 {
+fn dist_entry(sym: usize, len: u32) -> u32 {
     match DISTANCES.get(sym) {
-        Some(&(base, extra)) => (base as u32) << 13 | (extra as u32) << 8,
+        Some(&(base, extra)) => (base as u32) << 16 | len << 8 | extra as u32,
         None => INVALID,
     }
 }
 
-/// Merges a literal with the literal after it where both codes fit the index.
-fn pair_literals(table: &mut [u32]) {
-    // Downwards, because entry `i` reads entry `i >> len`, which must not be paired yet.
-    for i in (0..1usize << LITLEN_BITS).rev() {
-        let first = table[i];
-        if first & LITERAL == 0 {
-            continue;
-        }
-        let len = first & 0xFF;
-        let second = table[i >> len];
-        let total = len + (second & 0xFF);
-        if second & LITERAL != 0 && total <= LITLEN_BITS {
-            table[i] = LITERAL | PAIR | (second & 0xFF00) << 8 | first & 0xFF00 | total;
-        }
-    }
-}
-
-struct Inflater<'a, 'o, C> {
-    bits: Bits<'a>,
-    out: &'o mut Vec<u8>,
+struct Inflater<'a, 'b> {
+    bits: &'b mut Bits<'a>,
+    buf: &'b mut Vec<u8>,
     pos: usize,
-    max: usize,
     litlen: Vec<u32>,
     dist: Vec<u32>,
-    consumer: &'o mut C,
-    /// Position from which the consumer wants to be called again.
-    next_progress: usize,
 }
 
-/// Decompresses into `out`, which may be larger than needed and is grown up to
-/// `max` bytes. When the output is full the rest of the stream is not read and
-/// the error is `TooLarge`.
-///
-/// The consumer is called now and then, but not at the end.
-pub(crate) fn inflate_to<C: Consumer>(
-    input: &[u8],
-    out: &mut Vec<u8>,
-    max: usize,
-    consumer: &mut C,
-) -> Inflated {
-    let mut s = Inflater {
-        bits: Bits { input, pos: 0, buf: 0, count: 0 },
-        out,
-        pos: 0,
-        max,
-        litlen: Vec::new(),
-        dist: Vec::new(),
-        consumer,
-        next_progress: STRIDE,
-    };
-    let error = s.run().err();
-    Inflated { written: s.pos, consumed: s.bits.consumed(), error }
+/// Decompresses a stream into `buf`. Returns where in `buf` the output ends.
+pub(crate) fn inflate_to(
+    bits: &mut Bits,
+    buf: &mut Vec<u8>,
+    output: &mut impl Output,
+) -> Result<usize, InflateError> {
+    let mut s = Inflater { bits, buf, pos: 0, litlen: Vec::new(), dist: Vec::new() };
+    let result = s.run(output);
+    // What came before an error may be of use.
+    let mut pos = s.pos;
+    output.make_room(buf, &mut pos)?;
+    result.map(|()| pos)
 }
 
-impl<C: Consumer> Inflater<'_, '_, C> {
-    fn run(&mut self) -> Result<(), InflateError> {
+impl Inflater<'_, '_> {
+    fn run(&mut self, output: &mut impl Output) -> Result<(), InflateError> {
         loop {
             let last = self.bits.take(1)? == 1;
             match self.bits.take(2)? {
-                0 => self.stored()?,
+                0 => self.stored(output)?,
                 1 => {
                     let mut lens = [8u8; 288];
                     lens[144..256].fill(9);
                     lens[256..280].fill(7);
                     self.set_codes(&lens, &[5; 32])?;
-                    self.compressed()?;
+                    self.compressed(output)?;
                 }
                 2 => {
                     self.read_codes()?;
-                    self.compressed()?;
+                    self.compressed(output)?;
                 }
                 _ => return Err(InflateError::Corrupt("unknown block type")),
             }
@@ -281,53 +350,41 @@ impl<C: Consumer> Inflater<'_, '_, C> {
         }
     }
 
-    /// Makes room for `n` more bytes.
-    #[cold]
-    fn grow(&mut self, n: usize) -> Result<(), InflateError> {
-        let need = self.pos.checked_add(n).ok_or(InflateError::TooLarge)?;
-        if need > self.max {
-            return Err(InflateError::TooLarge);
+    fn stored(&mut self, output: &mut impl Output) -> Result<(), InflateError> {
+        self.bits.align();
+        let mut len = self.bits.take(16)? as usize;
+        let check = self.bits.take(16)? as usize;
+        if len != !check & 0xFFFF {
+            return Err(InflateError::Corrupt("bad stored block length"));
         }
-        if need > self.out.len() {
-            let len = need.max(self.out.len().saturating_mul(2)).max(4096).min(self.max);
-            self.out.resize(len, 0);
+        while len > 0 {
+            output.make_room(self.buf, &mut self.pos)?;
+            let room = &mut self.buf[self.pos..];
+            // Whole bytes that are in the bit buffer come first.
+            let n = if self.bits.count > 0 {
+                room[0] = self.bits.buf as u8;
+                self.bits.consume(8)?;
+                1
+            } else {
+                self.bits.buf = 0;
+                let input = &self.bits.input[self.bits.pos..];
+                let n = len.min(room.len()).min(input.len());
+                room[..n].copy_from_slice(&input[..n]);
+                self.bits.pos += n;
+                if n == 0 && !self.bits.next_piece() {
+                    return Err(InflateError::Truncated);
+                }
+                n
+            };
+            self.pos += n;
+            len -= n;
         }
         Ok(())
     }
 
-    fn stored(&mut self) -> Result<(), InflateError> {
-        let partial = self.bits.count % 8;
-        self.bits.consume(partial)?;
-        let len = self.bits.take(16)?;
-        let check = self.bits.take(16)?;
-        if len != !check & 0xFFFF {
-            return Err(InflateError::Corrupt("bad stored block length"));
-        }
-        // Hand the buffered whole bytes back and copy from the input directly.
-        let start = self.bits.consumed();
-        self.bits.buf = 0;
-        self.bits.count = 0;
-        self.bits.pos = start;
-        let len = len as usize;
-        let available = len.min(self.bits.input.len() - start);
-        let fits = available.min(self.max - self.pos);
-        self.grow(fits)?;
-        self.out[self.pos..self.pos + fits].copy_from_slice(&self.bits.input[start..start + fits]);
-        self.pos += fits;
-        self.bits.pos += fits;
-        if fits < available {
-            Err(InflateError::TooLarge)
-        } else if available < len {
-            Err(InflateError::Truncated)
-        } else {
-            Ok(())
-        }
-    }
-
     fn set_codes(&mut self, litlen: &[u8], dist: &[u8]) -> Result<(), InflateError> {
-        build_table(litlen, LITLEN_BITS, &mut self.litlen, true, litlen_entry)?;
-        pair_literals(&mut self.litlen);
-        build_table(dist, DIST_BITS, &mut self.dist, true, dist_entry)
+        build_table(litlen, LITLEN_BITS, &mut self.litlen, true, true, litlen_entry)?;
+        build_table(dist, DIST_BITS, &mut self.dist, true, false, dist_entry)
     }
 
     /// Reads the code description of a dynamic block.
@@ -342,17 +399,19 @@ impl<C: Consumer> Inflater<'_, '_, C> {
         for &i in &CODE_LENGTH_ORDER[..code_count] {
             code_lens[i] = self.bits.take(3)? as u8;
         }
-        let mut table = Vec::new();
-        build_table(&code_lens, 7, &mut table, false, |sym| (sym as u32) << 13)?;
+        let table = &mut self.dist;
+        build_table(&code_lens, CODE_LENGTH_BITS, table, false, false, |sym, _| {
+            (sym as u32) << 16
+        })?;
 
         let mut lens = [0u8; 286 + 30];
         let total = litlen_count + dist_count;
         let mut i = 0;
         while i < total {
             self.bits.refill();
-            let e = table[(self.bits.buf & 127) as usize];
+            let e = table[(self.bits.buf & ((1 << CODE_LENGTH_BITS) - 1)) as usize];
             self.bits.consume(e & 0xFF)?;
-            let sym = e >> 13;
+            let sym = e >> 16;
             let (value, repeat) = match sym {
                 0..=15 => (sym as u8, 1),
                 16 => {
@@ -377,148 +436,145 @@ impl<C: Consumer> Inflater<'_, '_, C> {
     }
 
     /// Decodes the symbols of a block up to its end-of-block code.
-    fn compressed(&mut self) -> Result<(), InflateError> {
-        // Moved out so that the borrow checker sees fixed-size tables apart from `self`.
-        let litlen = std::mem::take(&mut self.litlen);
-        let dist = std::mem::take(&mut self.dist);
-        let result = self.symbols(&litlen, &dist);
-        self.litlen = litlen;
-        self.dist = dist;
-        result
-    }
-
-    fn symbols(&mut self, litlen: &[u32], dist: &[u32]) -> Result<(), InflateError> {
-        const LIT_SIZE: usize = 1 << LITLEN_BITS;
-        const DIST_SIZE: usize = 1 << DIST_BITS;
-        let lit_first = litlen.first_chunk::<LIT_SIZE>().expect("table size");
-        let dist_first = dist.first_chunk::<DIST_SIZE>().expect("table size");
+    fn compressed(&mut self, output: &mut impl Output) -> Result<(), InflateError> {
         loop {
             // Most symbols go through the fast loop. One is then decoded with
-            // care, which copes with both ends and always makes progress.
-            self.symbols_fast(litlen, lit_first, dist, dist_first);
-            if self.pos >= self.next_progress {
-                self.consumer.progress(self.out, self.pos);
-                self.next_progress = self.pos + STRIDE;
+            // care, which copes with the end of the input and of the block and
+            // always makes progress.
+            self.symbols_fast();
+            if self.buf.len() - self.pos < ROOM {
+                output.make_room(self.buf, &mut self.pos)?;
+            } else if self.symbol()? {
+                return Ok(());
             }
-            self.bits.refill();
-            let mut e = lit_first[self.bits.buf as usize % LIT_SIZE];
-            // Up to three table hits of literals fit the 56 bits along with
-            // nothing else; a match needs 48 bits, so it refills first.
-            if e & LITERAL != 0 {
-                self.literals(e)?;
-                e = lit_first[self.bits.buf as usize % LIT_SIZE];
-                if e & LITERAL != 0 {
-                    self.literals(e)?;
-                    e = lit_first[self.bits.buf as usize % LIT_SIZE];
-                    if e & LITERAL != 0 {
-                        self.literals(e)?;
-                        continue;
-                    }
-                }
-                self.bits.refill();
-            }
-            if e & (SUBTABLE | SPECIAL) != 0 {
-                if e & SUBTABLE != 0 {
-                    self.bits.consume(LITLEN_BITS)?;
-                    let index = self.bits.buf as usize & ((1 << (e >> 8 & 31)) - 1);
-                    e = litlen[(e >> 13 & 0x7FFF) as usize + index];
-                    if e & LITERAL != 0 {
-                        self.literals(e)?;
-                        continue;
-                    }
-                }
-                if e & SPECIAL != 0 {
-                    if e & !0xFF == END {
-                        return self.bits.consume(e & 0xFF);
-                    }
-                    return Err(self.invalid("invalid length code"));
-                }
-            }
-            self.bits.consume(e & 0xFF)?;
-            let extra = e >> 8 & 31;
-            let len = (e >> 13 & 0x7FFF) as usize + (self.bits.buf as usize & ((1 << extra) - 1));
-            self.bits.consume(extra)?;
-
-            let mut d = dist_first[self.bits.buf as usize % DIST_SIZE];
-            if d & (SUBTABLE | SPECIAL) != 0 {
-                if d & SUBTABLE != 0 {
-                    self.bits.consume(DIST_BITS)?;
-                    let index = self.bits.buf as usize & ((1 << (d >> 8 & 31)) - 1);
-                    d = dist[(d >> 13 & 0x7FFF) as usize + index];
-                }
-                if d & SPECIAL != 0 {
-                    return Err(self.invalid("invalid distance code"));
-                }
-            }
-            self.bits.consume(d & 0xFF)?;
-            let extra = d >> 8 & 31;
-            let distance =
-                (d >> 13 & 0x7FFF) as usize + (self.bits.buf as usize & ((1 << extra) - 1));
-            self.bits.consume(extra)?;
-            self.copy_match(distance, len)?;
         }
     }
 
+    /// Finds the entry for the next bits and consumes those.
+    fn lookup(&mut self, distance: bool, what: &'static str) -> Result<u32, InflateError> {
+        let (table, bits) =
+            if distance { (&self.dist, DIST_BITS) } else { (&self.litlen, LITLEN_BITS) };
+        let mut e = table[self.bits.buf as usize & ((1 << bits) - 1)];
+        if e & LITERAL == 0 && e & SUBTABLE != 0 {
+            self.bits.consume(bits)?;
+            e = table[(e >> 16) as usize + (self.bits.buf as usize & ((1 << (e >> 8 & 15)) - 1))];
+        }
+        if e & LITERAL == 0 && e & !0xFF == INVALID {
+            // Unless the zero bits past the end of the input made it up.
+            let truncated = self.bits.count < 15 && self.bits.at_end();
+            return Err(if truncated {
+                InflateError::Truncated
+            } else {
+                InflateError::Corrupt(what)
+            });
+        }
+        Ok(e)
+    }
+
+    /// Decodes one table entry, or a whole match. Returns whether the block ended.
+    fn symbol(&mut self) -> Result<bool, InflateError> {
+        self.bits.refill();
+        let e = self.lookup(false, "invalid length code")?;
+        if e & LITERAL != 0 {
+            self.bits.consume(e & 0xFF)?;
+            self.buf[self.pos..self.pos + 2].copy_from_slice(&((e >> 8) as u16).to_le_bytes());
+            self.pos += 1 + (e >> 30 & 1) as usize;
+            return Ok(false);
+        }
+        if e & SPECIAL != 0 {
+            self.bits.consume(e & 0xFF)?;
+            return Ok(true);
+        }
+        let len = value(e, self.bits.buf);
+        self.bits.consume(e & 0xFF)?;
+        let d = self.lookup(true, "invalid distance code")?;
+        let distance = value(d, self.bits.buf);
+        self.bits.consume(d & 0xFF)?;
+        if distance > self.pos {
+            return Err(InflateError::Corrupt("distance too far back"));
+        }
+        copy_match(self.buf, self.pos, distance, len);
+        self.pos += len;
+        Ok(false)
+    }
+
     /// Decodes symbols while there is plenty of input and room, up to anything
-    /// out of the ordinary. Works on local copies, which the compiler keeps in
-    /// registers.
-    fn symbols_fast(
-        &mut self,
-        litlen: &[u32],
-        lit_first: &[u32; 1 << LITLEN_BITS],
-        dist: &[u32],
-        dist_first: &[u32; 1 << DIST_BITS],
-    ) {
+    /// out of the ordinary.
+    fn symbols_fast(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::x86::with_bmi2(self, |s| s.symbols_fast_inner()) {
+            return;
+        }
+        self.symbols_fast_inner();
+    }
+
+    #[inline(always)]
+    fn symbols_fast_inner(&mut self) {
+        const LIT_SIZE: usize = 1 << LITLEN_BITS;
+        const DIST_SIZE: usize = 1 << DIST_BITS;
+        let (litlen, dist) = (&self.litlen[..], &self.dist[..]);
+        let lit_first = litlen.first_chunk::<LIT_SIZE>().expect("table size");
+        let dist_first = dist.first_chunk::<DIST_SIZE>().expect("table size");
+        // Local copies, which the compiler keeps in registers.
         let input = self.bits.input;
         let (mut buf, mut count, mut from) = (self.bits.buf, self.bits.count, self.bits.pos);
         let mut pos = self.pos;
-        // Room for the literals and the match of one round.
-        let end = self.out.len().saturating_sub(MAX_MATCH + SLACK + 8).min(self.next_progress);
-        let out = &mut self.out[..];
+        let out = &mut self.buf[..];
+        let end = (out.len() + 1).saturating_sub(ROOM);
 
         macro_rules! refill {
+            ($bytes:expr) => {
+                buf |= u64::from_le_bytes(*$bytes) << count;
+                from += ((63 - count) >> 3) as usize;
+                count |= 56;
+            };
             () => {
                 let Some(bytes) = input.get(from..).and_then(|s| s.first_chunk::<8>()) else {
                     break;
                 };
-                buf |= u64::from_le_bytes(*bytes) << count;
-                from += ((63 - count) >> 3) as usize;
-                count |= 56;
+                refill!(bytes);
             };
         }
         macro_rules! consume {
-            ($n:expr) => {
-                let n = $n;
-                buf >>= n;
-                count -= n;
+            ($e:expr) => {
+                buf >>= $e & 63;
+                count -= $e & 0xFF;
             };
         }
         macro_rules! literals {
             ($e:expr) => {
-                consume!($e & 0xFF);
+                consume!($e);
                 out[pos..pos + 2].copy_from_slice(&(($e >> 8) as u16).to_le_bytes());
                 pos += 1 + ($e >> 30 & 1) as usize;
             };
         }
 
-        while pos < end {
-            refill!();
-            let mut e = lit_first[buf as usize % (1 << LITLEN_BITS)];
-            // Four entries take 48 bits at most. A match can take that much
-            // on its own, so it refills first.
+        // At the top of the loop `e` is always the entry for the next bits, of
+        // which there are at least 56. A lookup needs only a few. So it can begin
+        // before the refill, and after a match before the bytes are copied.
+        let Some(bytes) = input.get(from..).and_then(|s| s.first_chunk::<8>()) else { return };
+        if pos >= end {
+            return;
+        }
+        refill!(bytes);
+        let mut e = lit_first[buf as usize % LIT_SIZE];
+        loop {
+            // Three entries take 36 bits at most, which leaves enough for a
+            // lookup. A match can take 48 bits, so it refills first.
             if e & LITERAL != 0 {
                 literals!(e);
-                e = lit_first[buf as usize % (1 << LITLEN_BITS)];
+                e = lit_first[buf as usize % LIT_SIZE];
                 if e & LITERAL != 0 {
                     literals!(e);
-                    e = lit_first[buf as usize % (1 << LITLEN_BITS)];
+                    e = lit_first[buf as usize % LIT_SIZE];
                     if e & LITERAL != 0 {
                         literals!(e);
-                        e = lit_first[buf as usize % (1 << LITLEN_BITS)];
-                        if e & LITERAL != 0 {
-                            literals!(e);
-                            continue;
+                        e = lit_first[buf as usize % LIT_SIZE];
+                        refill!();
+                        if pos >= end {
+                            break;
                         }
+                        continue;
                     }
                 }
                 refill!();
@@ -530,10 +586,14 @@ impl<C: Consumer> Inflater<'_, '_, C> {
                     break;
                 }
                 consume!(LITLEN_BITS);
-                let index = buf as usize & ((1 << (e >> 8 & 31)) - 1);
-                e = litlen[(e >> 13 & 0x7FFF) as usize + index];
+                e = litlen[(e >> 16) as usize + (buf as usize & ((1 << (e >> 8 & 15)) - 1))];
                 if e & LITERAL != 0 {
                     literals!(e);
+                    e = lit_first[buf as usize % LIT_SIZE];
+                    refill!();
+                    if pos >= end {
+                        break;
+                    }
                     continue;
                 }
                 if e & SPECIAL != 0 {
@@ -541,131 +601,97 @@ impl<C: Consumer> Inflater<'_, '_, C> {
                     break;
                 }
             }
-            consume!(e & 0xFF);
-            let extra = e >> 8 & 31;
-            let len = (e >> 13 & 0x7FFF) as usize + (buf as usize & ((1 << extra) - 1));
-            consume!(extra);
-
-            let mut d = dist_first[buf as usize % (1 << DIST_BITS)];
+            let len = value(e, buf);
+            consume!(e);
+            let mut d = dist_first[buf as usize % DIST_SIZE];
             if d & (SUBTABLE | SPECIAL) != 0 {
                 if d & SUBTABLE != 0 {
                     consume!(DIST_BITS);
-                    let index = buf as usize & ((1 << (d >> 8 & 31)) - 1);
-                    d = dist[(d >> 13 & 0x7FFF) as usize + index];
+                    d = dist[(d >> 16) as usize + (buf as usize & ((1 << (d >> 8 & 15)) - 1))];
                 }
                 if d & SPECIAL != 0 {
                     (buf, count) = saved;
                     break;
                 }
             }
-            consume!(d & 0xFF);
-            let extra = d >> 8 & 31;
-            let distance = (d >> 13 & 0x7FFF) as usize + (buf as usize & ((1 << extra) - 1));
-            consume!(extra);
+            let distance = value(d, buf);
+            consume!(d);
             if distance > pos {
                 (buf, count) = saved;
                 break;
             }
-            copy_within_slack(out, pos, distance, len);
+            let start = pos;
             pos += len;
+            // Of 56 bits at least 8 are left, which is too few.
+            let more = input.get(from..).and_then(|s| s.first_chunk::<8>());
+            if let Some(bytes) = more {
+                refill!(bytes);
+                e = lit_first[buf as usize % LIT_SIZE];
+            }
+            copy_match(out, start, distance, len);
+            if more.is_none() || pos >= end {
+                break;
+            }
         }
-        self.bits = Bits { input, pos: from, buf, count };
+        (self.bits.buf, self.bits.count, self.bits.pos) = (buf, count, from);
         self.pos = pos;
-    }
-
-    /// An unassigned code is an error, unless the zero bits past the end of the
-    /// input made it up.
-    #[cold]
-    fn invalid(&self, what: &'static str) -> InflateError {
-        if self.bits.count < 15 && self.bits.pos == self.bits.input.len() {
-            InflateError::Truncated
-        } else {
-            InflateError::Corrupt(what)
-        }
-    }
-
-    /// Writes the one or two literals of a table entry.
-    #[inline(always)]
-    fn literals(&mut self, e: u32) -> Result<(), InflateError> {
-        self.bits.consume(e & 0xFF)?;
-        let count = 1 + (e >> 30 & 1) as usize;
-        if let Some(slot) = self.out.get_mut(self.pos..self.pos + 2) {
-            slot.copy_from_slice(&((e >> 8) as u16).to_le_bytes());
-            self.pos += count;
-            return Ok(());
-        }
-        self.literals_tail(e, count)
-    }
-
-    #[cold]
-    fn literals_tail(&mut self, e: u32, count: usize) -> Result<(), InflateError> {
-        for i in 0..count {
-            self.grow(1)?;
-            self.out[self.pos] = (e >> (8 + 8 * i)) as u8;
-            self.pos += 1;
-        }
-        Ok(())
-    }
-
-    fn copy_match(&mut self, distance: usize, len: usize) -> Result<(), InflateError> {
-        if distance > self.pos {
-            return Err(InflateError::Corrupt("distance too far back"));
-        }
-        if self.pos + len + SLACK > self.out.len() {
-            return self.copy_match_tail(distance, len);
-        }
-        copy_within_slack(self.out, self.pos, distance, len);
-        self.pos += len;
-        Ok(())
-    }
-
-    /// The same near the end of the output buffer.
-    #[cold]
-    fn copy_match_tail(&mut self, distance: usize, len: usize) -> Result<(), InflateError> {
-        let fits = len.min(self.max - self.pos);
-        self.grow(fits)?;
-        for i in self.pos..self.pos + fits {
-            self.out[i] = self.out[i - distance];
-        }
-        self.pos += fits;
-        if fits < len {
-            return Err(InflateError::TooLarge);
-        }
-        Ok(())
     }
 }
 
-/// Copies may write this far past the end of a match.
-const SLACK: usize = 16;
+/// The length or distance that an entry and its extra bits stand for. `buf`
+/// starts with the code.
+#[inline(always)]
+fn value(e: u32, buf: u64) -> usize {
+    let bits = buf & ((1u64 << (e & 63)) - 1);
+    (e >> 16) as usize + (bits >> (e >> 8 & 15)) as usize
+}
 
 /// Copies a match to `pos` from `distance` before it.
 #[inline(always)]
-fn copy_within_slack(out: &mut [u8], pos: usize, distance: usize, len: usize) {
+fn copy_match(out: &mut [u8], pos: usize, distance: usize, len: usize) {
     let end = pos + len;
     let out = &mut out[..end + SLACK];
     if distance >= 16 {
         let mut to = pos;
-        while to < end {
+        loop {
             let block: [u8; 16] = *out[to - distance..].first_chunk().expect("in range");
             out[to..to + 16].copy_from_slice(&block);
             to += 16;
+            if to >= end {
+                return;
+            }
         }
     } else {
-        // The match repeats its own output. Spread one period over 16 bytes
+        // The match repeats its own output. Spread its period over 8 bytes
         // and advance by a whole number of periods.
-        let block: [u8; 16] = *out[pos - distance..].first_chunk().expect("in range");
-        let mut pattern = u128::from_le_bytes(block);
-        let mut period = 8 * distance as u32;
-        pattern &= (1 << period) - 1;
-        while period < 128 {
-            pattern |= pattern << period;
-            period *= 2;
-        }
-        let pattern = pattern.to_le_bytes();
-        let step = 16 - 16 % distance;
+        const REPEAT: [u64; 9] = {
+            let mut repeat = [1; 9];
+            let mut distance = 1;
+            while distance < 8 {
+                let mut at = distance;
+                while at < 8 {
+                    repeat[distance] |= 1 << (8 * at);
+                    at += distance;
+                }
+                distance += 1;
+            }
+            repeat
+        };
         let mut to = pos;
+        if distance >= 8 {
+            while to < end {
+                let block: [u8; 8] = *out[to - distance..].first_chunk().expect("in range");
+                out[to..to + 8].copy_from_slice(&block);
+                to += 8;
+            }
+            return;
+        }
+        let block: [u8; 8] = *out[pos - distance..].first_chunk().expect("in range");
+        let period = u64::from_le_bytes(block) & ((1 << (8 * distance)) - 1);
+        let pattern = period.wrapping_mul(REPEAT[distance]).to_le_bytes();
+        let step = 8 - 8 % distance;
         while to < end {
-            out[to..to + 16].copy_from_slice(&pattern);
+            out[to..to + 8].copy_from_slice(&pattern);
             to += step;
         }
     }

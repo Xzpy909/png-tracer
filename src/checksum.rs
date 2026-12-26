@@ -37,38 +37,47 @@ impl Crc32 {
         Crc32(!0)
     }
 
-    /// Adds bytes, sixteen at a time ("slicing-by-16").
+    /// Adds bytes.
     pub fn update(&mut self, data: &[u8]) {
-        let mut c = self.0;
-        let (blocks, rest) = data.as_chunks::<16>();
-        for b in blocks {
-            let x = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            c = CRC[15][(x & 0xFF) as usize]
-                ^ CRC[14][(x >> 8 & 0xFF) as usize]
-                ^ CRC[13][(x >> 16 & 0xFF) as usize]
-                ^ CRC[12][(x >> 24) as usize]
-                ^ CRC[11][b[4] as usize]
-                ^ CRC[10][b[5] as usize]
-                ^ CRC[9][b[6] as usize]
-                ^ CRC[8][b[7] as usize]
-                ^ CRC[7][b[8] as usize]
-                ^ CRC[6][b[9] as usize]
-                ^ CRC[5][b[10] as usize]
-                ^ CRC[4][b[11] as usize]
-                ^ CRC[3][b[12] as usize]
-                ^ CRC[2][b[13] as usize]
-                ^ CRC[1][b[14] as usize]
-                ^ CRC[0][b[15] as usize];
-        }
-        for &b in rest {
-            c = CRC[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
-        }
-        self.0 = c;
+        #[cfg(target_arch = "x86_64")]
+        let (state, data) = crate::x86::crc32(self.0, data);
+        #[cfg(not(target_arch = "x86_64"))]
+        let (state, data) = (self.0, data);
+        self.0 = crc_continue(state, data);
     }
 
     pub fn finish(self) -> u32 {
         !self.0
     }
+}
+
+/// Adds bytes to the state of a CRC-32, sixteen at a time ("slicing-by-16").
+pub(crate) fn crc_continue(state: u32, data: &[u8]) -> u32 {
+    let mut c = state;
+    let (blocks, rest) = data.as_chunks::<16>();
+    for b in blocks {
+        let x = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        c = CRC[15][(x & 0xFF) as usize]
+            ^ CRC[14][(x >> 8 & 0xFF) as usize]
+            ^ CRC[13][(x >> 16 & 0xFF) as usize]
+            ^ CRC[12][(x >> 24) as usize]
+            ^ CRC[11][b[4] as usize]
+            ^ CRC[10][b[5] as usize]
+            ^ CRC[9][b[6] as usize]
+            ^ CRC[8][b[7] as usize]
+            ^ CRC[7][b[8] as usize]
+            ^ CRC[6][b[9] as usize]
+            ^ CRC[5][b[10] as usize]
+            ^ CRC[4][b[11] as usize]
+            ^ CRC[3][b[12] as usize]
+            ^ CRC[2][b[13] as usize]
+            ^ CRC[1][b[14] as usize]
+            ^ CRC[0][b[15] as usize];
+    }
+    for &b in rest {
+        c = CRC[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c
 }
 
 /// Adler-32 of `data`.
@@ -78,6 +87,12 @@ pub(crate) fn adler32(data: &[u8]) -> u32 {
 
 /// Adler-32 of `data` after bytes whose checksum is `before`; 1 if there are none.
 pub(crate) fn adler32_continue(before: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    let (before, data) = crate::x86::adler32(before, data);
+    adler32_portable(before, data)
+}
+
+fn adler32_portable(before: u32, data: &[u8]) -> u32 {
     const MOD: u64 = 65521;
     const LANES: usize = 32;
     // Few enough blocks for sums of bytes to fit 16 bits, which vectorises best.
@@ -130,6 +145,18 @@ mod tests {
     }
 
     #[test]
+    fn every_length_and_implementation_agrees() {
+        let data: Vec<u8> = (0..600u32).map(|i| ((i * i) >> 3) as u8).collect();
+        for len in 0..data.len() {
+            let data = &data[len / 7..len];
+            let mut crc = Crc32::new();
+            crc.update(data);
+            assert_eq!(crc.0, crc_continue(!0, data), "{len}");
+            assert_eq!(adler32(data), adler32_portable(1, data), "{len}");
+        }
+    }
+
+    #[test]
     fn blocks_match_bytewise() {
         let data = vec![0xFFu8; 100_003];
         let (mut a, mut b) = (1u64, 0u64);
@@ -138,6 +165,7 @@ mod tests {
             b = (b + a) % 65521;
         }
         assert_eq!(adler32(&data) as u64, b << 16 | a);
+        assert_eq!(adler32_portable(1, &data) as u64, b << 16 | a);
         let first = adler32(&data[..777]);
         assert_eq!(adler32_continue(first, &data[777..]), adler32(&data));
         let mut whole = Crc32::new();

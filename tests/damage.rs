@@ -56,7 +56,13 @@ fn try_everything(file: &[u8]) {
         let _ = decoder.read_info();
         if let Ok(image) = decoder.decode() {
             assert_eq!(image.data.len(), image.info.row_bytes() * image.info.height as usize);
-            let _ = (image.to_rgba8(), image.to_rgba16());
+            let _ = image.to_rgba16();
+            let rgba = image.to_rgba8();
+            match decoder.decode_rgba8() {
+                Ok(direct) => assert!(direct.data == rgba && direct.damaged == image.damaged),
+                Err(e) => assert!(e == DecodeError::TooLarge && rgba.len() > 1 << 22),
+            }
+            assert!(image.clone().into_rgba8() == rgba);
             // A strict result must be fit for encoding, metadata aside.
             if !tolerant {
                 let mut info = image.info.clone();
@@ -170,6 +176,7 @@ fn size_limits() {
     let file = Encoder::new(info).encode(&data).unwrap();
     assert!(Decoder::new(&file).max_bytes(40_000).decode().is_ok());
     assert_eq!(Decoder::new(&file).max_bytes(39_999).decode(), Err(DecodeError::TooLarge));
+    assert_eq!(Decoder::new(&file).max_bytes(39_999).decode_rgba8(), Err(DecodeError::TooLarge));
 
     // A tiny file that claims to be large, within and beyond the limit.
     let stream = deflate::zlib_compress(&[0; 100], Effort::Balanced);
