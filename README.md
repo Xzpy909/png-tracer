@@ -102,4 +102,4 @@ other PNG or DEFLATE implementations.
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer. Copyright 2026 xzpy; see [NOTICE](NOTICE).
